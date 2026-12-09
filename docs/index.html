@@ -1,0 +1,174 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>文字ブレード v4.0.0 全文字タグ・物理・吸収・クリ率図鑑</title>
+  <link rel="stylesheet" href="./style.css">
+</head>
+<body>
+  <header class="site-header">
+    <div class="header-inner">
+      <div>
+        <h1>文字ブレード v4.0.0 攻略データベース</h1>
+        <p class="subtitle">全書体 (~38,000字) の単体寿命・吸収力(順/逆 × 被クリ有無 × 4段階攻撃力)・クリティカル率・バグ判定・重量をタグ＆昇順/降順ソートで探索</p>
+      </div>
+      <div class="header-stats" id="headerStats">データ読込中...</div>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="panel controls-panel">
+      <div class="preset-bar">
+        <span class="group-label">1クリック攻略ランキング:</span>
+        <div class="preset-row" id="presetBar">
+          <button type="button" class="preset-btn" data-preset="normal_absorb">正常・吸収ランキング</button>
+          <button type="button" class="preset-btn" data-preset="counter_absorb">高火力限定カウンター吸収</button>
+          <button type="button" class="preset-btn" data-preset="crit_absorb">対クリティカル吸収</button>
+          <button type="button" class="preset-btn" data-preset="crit_rate">クリティカル率ランキング</button>
+          <button type="button" class="preset-btn" data-preset="lifespan">単体長寿命ランキング</button>
+          <button type="button" class="preset-btn" data-preset="bugs">バグ文字まとめ</button>
+          <button type="button" class="preset-btn" data-preset="heaviest">最重量</button>
+          <button type="button" class="preset-btn" data-preset="lightest">最軽量</button>
+        </div>
+      </div>
+
+      <div class="search-row">
+        <div class="search-box">
+          <label for="searchInput">文字・Unicode検索（複数文字まとめ検索対応：例 <code>伎囈◯文</code> や <code>U+4F0E</code>）</label>
+          <div class="search-input-wrap">
+            <input id="searchInput" type="search" placeholder="調べたい文字を入力 (例: 伎, 囈, 衜, 疇, 伎囈◯文, U+4F0E)">
+            <button id="clearFiltersBtn" type="button" class="btn-secondary">条件リセット</button>
+          </div>
+        </div>
+
+        <div class="scope-box">
+          <label>表示範囲</label>
+          <div class="segmented" id="scopeToggle">
+            <button type="button" data-scope="all" class="active">全文字</button>
+            <button type="button" data-scope="sim">実戦シミュ済みのみ</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="filter-groups">
+        <div class="filter-group">
+          <span class="group-label">書体</span>
+          <div class="pill-row" id="fontFilters">
+            <button type="button" class="pill active" data-font="gothic">ゴシック</button>
+            <button type="button" class="pill active" data-font="mincho">明朝体</button>
+            <button type="button" class="pill active" data-font="pop">POP</button>
+            <button type="button" class="pill active" data-font="brush">行書体</button>
+          </div>
+        </div>
+
+        <div class="filter-group">
+          <span class="group-label">文字種</span>
+          <div class="pill-row" id="catFilters">
+            <button type="button" class="pill active" data-cat="hiragana">ひらがな</button>
+            <button type="button" class="pill active" data-cat="katakana">カタカナ</button>
+            <button type="button" class="pill active" data-cat="kanji">漢字</button>
+            <button type="button" class="pill active" data-cat="alphanumeric">英数字</button>
+            <button type="button" class="pill active" data-cat="symbol">記号</button>
+            <button type="button" class="pill active" data-cat="other">その他</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="tag-section">
+        <div class="tag-header">
+          <span class="group-label">タグの有無フィルタ（クリックで <span class="legend-inc">+必須</span> → <span class="legend-exc">−除外</span> → 解除）</span>
+          <span class="match-count" id="matchCount">0 件</span>
+        </div>
+        <div class="tag-cloud" id="tagCloud"></div>
+      </div>
+
+      <div class="sort-bar">
+        <div class="sort-controls">
+          <label for="sortSelect">並び替え軸:</label>
+          <select id="sortSelect">
+            <option value="lifespan_effective">1. ぶつからなかった時の寿命（総合：実測優先/理論）</option>
+            <option value="solo_lifespan_sec">1a. 単体実測寿命 (秒)</option>
+            <option value="solo_lifespan_theory_sec">1b. 単体理論寿命 (秒)</option>
+            <option value="absorb_best_measured">2. 吸収力（実測4条件最大 平均Δスピン）</option>
+            <option value="absorb_same_nocrit">2a. 吸収力：順回転 × 被クリなし</option>
+            <option value="absorb_same_crit">2b. 吸収力：順回転 × 被クリあり</option>
+            <option value="absorb_rev_nocrit">2c. 吸収力：逆回転 × 被クリなし</option>
+            <option value="absorb_rev_crit">2d. 吸収力：逆回転 × 被クリあり</option>
+            <option value="absorb_min_opp_power">2e. 吸収発動 最低相手攻撃力 (0.25〜1.00)</option>
+            <option value="geom_absorb_best">2f. 幾何吸収効率スコア (全3.8万字)</option>
+            <option value="absorb_best_max_delta">2g. 最大吸収量 Δスピン (実測ピーク)</option>
+            <option value="absorb_best_prob">2h. 実測吸収確率</option>
+            <option value="absorb_on_crit_best">2i. 被クリティカル時 Δスピン</option>
+            <option value="crit_effective">3. クリティカル率（総合：実測優先/幾何）</option>
+            <option value="crit_rate_measured">3a. 実測クリティカル率</option>
+            <option value="geom_crit_prob">3b. 幾何クリティカル確率 (全3.8万字)</option>
+            <option value="crit_tip_count">3c. クリティカル先端数</option>
+            <option value="bug_severity">4. バグ文字度（分類・テンソル発散度）</option>
+            <option value="inertia_ratio">4a. 慣性テンソル比 (Imax / Imin)</option>
+            <option value="mass">5. 文字の重量（質量）</option>
+            <option value="stat_speed">5a. 公式スピード</option>
+            <option value="stat_power">5b. 公式パワー</option>
+            <option value="stat_balance">5c. 公式バランス</option>
+          </select>
+          <button type="button" id="sortDirBtn" class="btn-sort" data-dir="desc">降順 ▼</button>
+        </div>
+        <div class="export-controls">
+          <button type="button" id="copyWikiBtn" class="btn-secondary">atwiki記法コピー (上位50件)</button>
+          <button type="button" id="downloadCsvBtn" class="btn-secondary">CSVダウンロード</button>
+          <span id="copyStatus" class="copy-status"></span>
+        </div>
+      </div>
+    </section>
+
+    <section class="panel compare-panel hidden" id="comparePanel">
+      <div class="compare-header">
+        <h2>2文字比較 (A vs B)</h2>
+        <button type="button" id="clearCompareBtn" class="btn-secondary">比較クリア</button>
+      </div>
+      <div id="compareBody" class="compare-body"></div>
+    </section>
+
+    <section class="panel table-panel">
+      <div class="table-wrap">
+        <table id="glyphTable">
+          <thead>
+            <tr>
+              <th>文字</th>
+              <th>書体</th>
+              <th class="sortable" data-key="mass">重量</th>
+              <th class="sortable" data-key="lifespan_effective">単体寿命(秒)</th>
+              <th class="sortable" data-key="absorb_best_measured">吸収力(実測)</th>
+              <th class="sortable" data-key="absorb_best_prob">吸収確率</th>
+              <th class="sortable" data-key="absorb_min_opp_power">最低相手火力</th>
+              <th class="sortable" data-key="geom_absorb_best">幾何吸収</th>
+              <th class="sortable" data-key="crit_effective">クリ率</th>
+              <th class="sortable" data-key="bug_severity">バグ判定</th>
+              <th>タグ</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody id="tableBody">
+            <tr><td colspan="12" class="loading-cell">データを読み込んでいます...</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="pagination" id="pagination">
+        <button type="button" id="prevPageBtn" class="btn-secondary">← 前へ</button>
+        <span id="pageInfo">1 / 1</span>
+        <button type="button" id="nextPageBtn" class="btn-secondary">次へ →</button>
+      </div>
+    </section>
+  </main>
+
+  <div class="modal hidden" id="detailModal" role="dialog" aria-modal="true">
+    <div class="modal-backdrop" id="modalBackdrop"></div>
+    <div class="modal-card">
+      <button type="button" class="modal-close" id="modalCloseBtn" aria-label="閉じる">✕</button>
+      <div id="detailContent"></div>
+    </div>
+  </div>
+
+  <script src="./app.js" type="module"></script>
+</body>
+</html>
