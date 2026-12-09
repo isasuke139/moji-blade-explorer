@@ -27,6 +27,7 @@ function parseArgs(argv) {
     append: false,
     critChar: '文',
     critFont: 'gothic',
+    label: '',
   };
   for (let i = 2; i < argv.length; i++) {
     const a = argv[i];
@@ -37,6 +38,7 @@ function parseArgs(argv) {
     else if (a === '--append') args.append = true;
     else if (a === '--crit-char') args.critChar = argv[++i];
     else if (a === '--crit-font') args.critFont = argv[++i];
+    else if (a === '--label') args.label = argv[++i];
   }
   return args;
 }
@@ -94,9 +96,23 @@ function simSolo(glyph, eng) {
     spawns: [{ x: 0, z: 2.8 }],
   });
 
-  const v4Mass = roundNum(battle.tops[0].body.mass(), 6);
-  const v4AxialInertia = roundNum(battle.tops[0].inertia, 6);
+  const top0 = battle.tops[0];
+  const v4Mass = roundNum(top0.body.mass(), 6);
+  const v4AxialInertia = roundNum(top0.inertia, 6);
   const v4PartsCount = glyph.parts ? glyph.parts.length : 0;
+  const pi = top0.body.principalInertia();
+  const iMin = Math.min(pi.x, pi.y, pi.z);
+  const iMax = Math.max(pi.x, pi.y, pi.z);
+  const v4RatioRaw = (!Number.isFinite(iMin) || !Number.isFinite(iMax))
+    ? 1e12
+    : (iMin > 1e-12 ? iMax / iMin : 1e12);
+  let v4BugClass = 'NORMAL';
+  if (!Number.isFinite(pi.x) || !Number.isFinite(pi.y) || !Number.isFinite(pi.z) || iMin <= 1e-12) {
+    v4BugClass = 'NO_ROTATION';
+  } else if (iMax > 1e5 || v4RatioRaw > 15) {
+    v4BugClass = 'AXIS_LOCK';
+  }
+  const lv = eng.topLaunchValues(top0, 1);
 
   let maxY = -Infinity;
   let maxVy = 0;
@@ -122,6 +138,13 @@ function simSolo(glyph, eng) {
     return {
       v4_mass: v4Mass,
       v4_axial_inertia: v4AxialInertia,
+      v4_principal_ix: roundNum(pi.x, 6),
+      v4_principal_iy: roundNum(pi.y, 6),
+      v4_principal_iz: roundNum(pi.z, 6),
+      v4_inertia_ratio: roundNum(v4RatioRaw, 4),
+      v4_bug_class: v4BugClass,
+      v4_launch_speed: roundNum(lv.speed, 6),
+      v4_launch_omega: roundNum(lv.omega, 6),
       v4_parts_count: v4PartsCount,
       solo_lifespan_sec: roundNum(battle.time, 4),
       solo_end_reason: battle.result?.reason || '時間切れ',
@@ -509,6 +532,7 @@ async function main() {
     encoding: 'utf-8',
   });
 
+  const prefix = args.label ? `[phase2:${args.label}]` : '[phase2]';
   const t0 = Date.now();
   let ok = 0;
   let errCount = 0;
@@ -517,7 +541,7 @@ async function main() {
     const t = tasks[i];
     try {
       const lib = await getLib(t.font);
-      if (i > 0 && i % 80 === 0) {
+      if (i > 0 && i % 30 === 0) {
         lib.cache.clear();
         lib.measurements.clear();
       }
@@ -537,11 +561,16 @@ async function main() {
         }) + '\n'
       );
     }
+    if ((i + 1) % 25 === 0 || i + 1 === tasks.length) {
+      const elapsedSec = (Date.now() - t0) / 1000;
+      const done = i + 1;
+      const rate = done / Math.max(elapsedSec, 0.001);
+      const etaMin = ((tasks.length - done) / rate / 60).toFixed(1);
+      console.log(`${prefix} ${done}/${tasks.length} ok=${ok} err=${errCount} elapsed=${elapsedSec.toFixed(1)}s eta=${etaMin}m`);
+    }
   }
 
   await new Promise((resolve) => outStream.end(resolve));
-  const elapsed = ((Date.now() - t0) / 1000).toFixed(2);
-  console.log(`[phase2] tasks=${tasks.length} ok=${ok} errors=${errCount} elapsed=${elapsed}s`);
 }
 
 main().catch((err) => {

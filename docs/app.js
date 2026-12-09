@@ -82,7 +82,7 @@ const state = {
   meta: null,
   colIdx: {},
   rows: [],
-  simDetails: null,
+  simShardCache: {},
   geomCache: {},
   filtered: [],
   page: 1,
@@ -131,16 +131,14 @@ function escapeHtml(s) {
 
 async function init() {
   try {
-    const [metaRes, allRes, simRes] = await Promise.all([
+    const [metaRes, allRes] = await Promise.all([
       fetch('./data/meta.json'),
       fetch('./data/all_glyphs.json'),
-      fetch('./data/sim_details.json'),
     ]);
     if (!metaRes.ok || !allRes.ok) throw new Error('データJSONの読み込みに失敗しました');
 
     state.meta = await metaRes.json();
     const allJson = await allRes.json();
-    state.simDetails = simRes.ok ? await simRes.json() : {};
 
     allJson.columns.forEach((name, i) => {
       state.colIdx[name] = i;
@@ -654,7 +652,7 @@ function renderCompare() {
       const ch = col(r, 'char');
       const ft = col(r, 'font');
       const key = `${ch}|${ft}`;
-      const sd = state.simDetails[key];
+      const isSim = Boolean(col(r, 'simulated'));
       const tagStr = col(r, 'tag_ids')
         .map((id) => state.meta.tags[id].name)
         .join(' / ');
@@ -666,7 +664,7 @@ function renderCompare() {
         <div class="kv-grid">
           <div class="kv-item"><div class="kv-label">重量 (質量)</div><div class="kv-val">${fmtNum(col(r, 'mass'), 3)}</div></div>
           <div class="kv-item"><div class="kv-label">単体寿命</div><div class="kv-val">${fmtNum(col(r, 'lifespan_effective'), 2, 's')}</div></div>
-          <div class="kv-item"><div class="kv-label">吸収力(順/逆)</div><div class="kv-val">${sd ? `${fmtSigned(col(r, 'absorb_same_nocrit'), 2)} / ${fmtSigned(col(r, 'absorb_rev_nocrit'), 2)}` : `幾何 ${fmtNum(col(r, 'geom_absorb_best'), 3)}`}</div></div>
+          <div class="kv-item"><div class="kv-label">吸収力(順/逆)</div><div class="kv-val">${isSim ? `${fmtSigned(col(r, 'absorb_same_nocrit'), 2)} / ${fmtSigned(col(r, 'absorb_rev_nocrit'), 2)}` : `幾何 ${fmtNum(col(r, 'geom_absorb_best'), 3)}`}</div></div>
           <div class="kv-item"><div class="kv-label">クリ率</div><div class="kv-val">${fmtPct(col(r, 'crit_effective'))}</div></div>
           <div class="kv-item"><div class="kv-label">バグ状態</div><div class="kv-val">${escapeHtml(BUG_LABELS[col(r, 'bug_status')] || col(r, 'bug_status'))}</div></div>
           <div class="kv-item"><div class="kv-label">発動最低相手火力</div><div class="kv-val">${col(r, 'absorb_min_opp_power') !== null ? Math.round(col(r, 'absorb_min_opp_power') * 100) + '%' : '—'}</div></div>
@@ -677,6 +675,62 @@ function renderCompare() {
     .join('')}</div>`;
 }
 window.__openDetail = (k) => openDetailModal(k);
+
+const SIM_COND_KEYS = ['same_nocrit', 'same_crit', 'rev_nocrit', 'rev_crit'];
+
+function expandSimDetail(compact) {
+  if (!compact) return null;
+  if (compact.matrix) return compact;
+  const s = compact.s || [];
+  const c = compact.c || [];
+  const a = compact.a || [];
+  const m = compact.m || [];
+  const matrix = {};
+  SIM_COND_KEYS.forEach((ck, idx) => {
+    const arr = m[idx] || [];
+    matrix[ck] = {
+      mean_delta_spin: arr[0] ?? 0,
+      max_delta_spin: arr[1] ?? 0,
+      absorb_prob: arr[2] ?? 0,
+      peak_spin_ratio: arr[3] ?? 1,
+      min_opp_power_to_absorb: arr[4] ?? null,
+      mean_delta_on_crit_taken: arr[5] ?? null,
+      absorb_prob_on_crit_taken: arr[6] ?? null,
+      crit_dealt_count: arr[7] ?? 0,
+      crit_taken_count: arr[8] ?? 0,
+      exchanges_count: arr[9] ?? 0,
+      tier_mean_delta: arr[10] || [],
+      tier_absorb_prob: arr[11] || [],
+    };
+  });
+  return {
+    solo_lifespan_sec: s[0] ?? null,
+    solo_end_reason: s[1] ?? '',
+    solo_max_y: s[2] ?? null,
+    solo_max_vy: s[3] ?? null,
+    solo_max_tilt_deg: s[4] ?? null,
+    total_exchanges: s[5] ?? 0,
+    crit_rate_measured: c[0] ?? 0,
+    crit_rate_same: c[1] ?? 0,
+    crit_rate_rev: c[2] ?? 0,
+    absorb_best_mean_delta: a[0] ?? 0,
+    absorb_min_opp_power_any: a[1] ?? null,
+    matrix,
+    sectors_12: compact.e || [],
+  };
+}
+
+async function getSimDetail(char, font) {
+  const buckets = state.meta?.sim_details_buckets || 8;
+  const b = char.codePointAt(0) % buckets;
+  const sk = `${font}_${b}`;
+  if (!state.simShardCache[sk]) {
+    const res = await fetch(`./data/sim_details/${sk}.json`);
+    if (res.ok) state.simShardCache[sk] = await res.json();
+    else state.simShardCache[sk] = {};
+  }
+  return expandSimDetail(state.simShardCache[sk][char] || null);
+}
 
 async function getSectors36(char, font, simDetail) {
   if (simDetail?.sectors_36?.length === 36) return simDetail.sectors_36;
@@ -694,13 +748,17 @@ async function openDetailModal(key) {
   state.modalKey = key;
   const ch = col(row, 'char');
   const ft = col(row, 'font');
-  const sd = state.simDetails[key] || null;
-  state.polarMode = sd ? 'emp12' : 'geom36';
+  const isSim = Boolean(col(row, 'simulated'));
 
   el('detailModal').classList.remove('hidden');
   el('detailContent').innerHTML = '<p>詳細データを読み込み中...</p>';
 
-  const sectors36 = await getSectors36(ch, ft, sd);
+  const [sd, sectors36] = await Promise.all([
+    isSim ? getSimDetail(ch, ft) : Promise.resolve(null),
+    getSectors36(ch, ft, null),
+  ]);
+  if (state.modalKey !== key) return;
+  state.polarMode = sd ? 'emp12' : 'geom36';
 
   const tagHtml = col(row, 'tag_ids')
     .map((id) => {

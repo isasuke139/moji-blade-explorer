@@ -1,8 +1,10 @@
 {
-  "generated_utc": "2026-12-09T02:28:30Z",
+  "generated_utc": "2026-12-09T03:22:48Z",
   "game_version": "v4.0.0",
   "total_glyphs": 37966,
   "simulated_glyphs": 300,
+  "sim_details_sharded": true,
+  "sim_details_buckets": 8,
   "fonts": {
     "gothic": "ゴシック",
     "mincho": "明朝体",

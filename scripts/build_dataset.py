@@ -8,11 +8,20 @@ from __future__ import annotations
 import argparse
 import csv
 import datetime as dt
+import gzip
 import json
 import math
 import unicodedata
 from pathlib import Path
 from typing import Any
+
+SIM_BUCKETS = 8
+TOP_SCALE = 1.24
+CONFIG_DRAG_TORQUE = 0.09 * (TOP_SCALE ** 5)
+CONFIG_AIR_DRAG = 0.0004
+CONFIG_SIM_RATE = 2.1
+CONFIG_STOP_RATE = math.pi
+CONFIG_STOP_DURATION = 0.2
 
 
 WIKI_WATCHLIST = {
@@ -139,11 +148,27 @@ def load_legacy_anomalies(analysis_dir: Path | None) -> dict[str, dict[str, str]
     return legacy
 
 
+def resolve_jsonl(data_dir: Path, stem: str) -> Path:
+    """Choose .jsonl.gz vs .jsonl (whichever exists, preferring newer mtime if both)."""
+    gz = data_dir / f"{stem}.jsonl.gz"
+    raw = data_dir / f"{stem}.jsonl"
+    if gz.is_file() and raw.is_file():
+        return gz if gz.stat().st_mtime >= raw.stat().st_mtime else raw
+    if gz.is_file():
+        return gz
+    return raw
+
+
 def read_jsonl(path: Path) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     if not path.is_file():
         return rows
-    with path.open("r", encoding="utf-8") as f:
+    opener = (
+        gzip.open(path, "rt", encoding="utf-8")
+        if path.suffix == ".gz"
+        else path.open("r", encoding="utf-8")
+    )
+    with opener as f:
         for line in f:
             line = line.strip()
             if not line:
@@ -153,6 +178,56 @@ def read_jsonl(path: Path) -> list[dict[str, Any]]:
             except json.JSONDecodeError:
                 continue
     return rows
+
+
+def load_or_snapshot_legacy(data_dir: Path) -> dict[str, dict[str, str]]:
+    """Load legacy Drive anomalies if mounted and snapshot to data/legacy_anomalies.json."""
+    snapshot = data_dir / "legacy_anomalies.json"
+    analysis_dir = find_legacy_analysis_dir()
+    if analysis_dir is not None:
+        legacy = load_legacy_anomalies(analysis_dir)
+        snapshot.write_text(
+            json.dumps(legacy, ensure_ascii=False, sort_keys=True, separators=(",", ":")),
+            encoding="utf-8",
+        )
+        return legacy
+    if snapshot.is_file():
+        return json.loads(snapshot.read_text(encoding="utf-8"))
+    return {}
+
+
+def compute_solo_theory(axial: float | None, launch_omega: float | None) -> float:
+    if (
+        axial is not None
+        and launch_omega is not None
+        and math.isfinite(axial)
+        and math.isfinite(launch_omega)
+        and axial > 0
+        and launch_omega > CONFIG_STOP_RATE
+    ):
+        val = (axial / (CONFIG_AIR_DRAG * CONFIG_SIM_RATE)) * math.log(
+            (CONFIG_DRAG_TORQUE + CONFIG_AIR_DRAG * launch_omega)
+            / (CONFIG_DRAG_TORQUE + CONFIG_AIR_DRAG * CONFIG_STOP_RATE)
+        ) + CONFIG_STOP_DURATION
+        return round(val, 4)
+    return 1.2
+
+
+def compact_cond(cobj: dict[str, Any]) -> list[Any]:
+    return [
+        cobj.get("mean_delta_spin"),
+        cobj.get("max_delta_spin"),
+        cobj.get("absorb_prob"),
+        cobj.get("peak_spin_ratio"),
+        cobj.get("min_opp_power_to_absorb"),
+        cobj.get("mean_delta_on_crit_taken"),
+        cobj.get("absorb_prob_on_crit_taken"),
+        cobj.get("crit_dealt_count", 0),
+        cobj.get("crit_taken_count", 0),
+        cobj.get("exchanges_count", 0),
+        cobj.get("tier_mean_delta", []),
+        cobj.get("tier_absorb_prob", []),
+    ]
 
 
 def safe_float(val: Any, default: float | None = None) -> float | None:
@@ -291,10 +366,15 @@ def main() -> None:
     data_dir = base / "data"
     docs_data_dir = base / "docs" / "data"
     docs_data_dir.mkdir(parents=True, exist_ok=True)
+    sim_shards_dir = docs_data_dir / "sim_details"
+    sim_shards_dir.mkdir(parents=True, exist_ok=True)
+    (docs_data_dir / "sim_details.json").unlink(missing_ok=True)
 
-    p1_raw = read_jsonl(data_dir / "phase1_all_glyphs.jsonl")
-    p2_raw = read_jsonl(data_dir / "phase2_sim_results.jsonl")
-    legacy_map = load_legacy_anomalies(find_legacy_analysis_dir())
+    p1_path = resolve_jsonl(data_dir, "phase1_all_glyphs")
+    p2_path = resolve_jsonl(data_dir, "phase2_sim_results")
+    p1_raw = read_jsonl(p1_path)
+    p2_raw = read_jsonl(p2_path)
+    legacy_map = load_or_snapshot_legacy(data_dir)
 
     p1_by_key: dict[str, dict[str, Any]] = {}
     for row in p1_raw:
@@ -310,21 +390,53 @@ def main() -> None:
         key = f"{row['char']}|{row['font']}"
         p2_by_key[key] = row
 
-    print(f"Loaded Phase1={len(p1_by_key):,}, Phase2={len(p2_by_key):,}, LegacyAnomalies={len(legacy_map):,}")
+    print(
+        f"Loaded Phase1={len(p1_by_key):,} ({p1_path.name}), "
+        f"Phase2={len(p2_by_key):,} ({p2_path.name}), "
+        f"LegacyAnomalies={len(legacy_map):,}"
+    )
 
     tag_index = {name: i for i, (name, _) in enumerate(TAG_DEFS)}
     tag_counts = {name: 0 for name, _ in TAG_DEFS}
 
+    cond_keys = ["same_nocrit", "same_crit", "rev_nocrit", "rev_crit"]
     master_records: list[dict[str, Any]] = []
-    sim_details: dict[str, Any] = {}
+    sim_matrices: dict[str, dict[str, Any]] = {}
+    sim_shards: dict[str, list[dict[str, Any]]] = {
+        f: [{} for _ in range(SIM_BUCKETS)] for f in FONT_LABELS
+    }
     geom_by_font: dict[str, dict[str, Any]] = {f: {} for f in FONT_LABELS}
+    sim_count = 0
 
     for key, r1 in sorted(p1_by_key.items(), key=lambda kv: (kv[1]["font"], ord(kv[1]["char"][0]))):
         sim = p2_by_key.get(key)
         leg = legacy_map.get(key)
 
-        bug_v4 = r1.get("bug_class_v4", "NORMAL")
+        has_live_v4 = sim is not None and sim.get("v4_bug_class") is not None
+        bug_v4 = sim["v4_bug_class"] if has_live_v4 else r1.get("bug_class_v4", "NORMAL")
         bug_status = bug_v4
+
+        inertia_ratio = (
+            safe_float(sim.get("v4_inertia_ratio"), safe_float(r1.get("inertia_ratio"), 1.0) or 1.0)
+            if has_live_v4
+            else (safe_float(r1.get("inertia_ratio"), 1.0) or 1.0)
+        ) or 1.0
+
+        axial_inertia = (
+            safe_float(sim.get("v4_axial_inertia"))
+            if (sim and sim.get("v4_axial_inertia") is not None)
+            else (safe_float(r1.get("axial_inertia"), 0.0) or 0.0)
+        )
+        launch_speed = (
+            safe_float(sim.get("v4_launch_speed"), safe_float(r1.get("launch_speed"), 0.0))
+            if has_live_v4
+            else safe_float(r1.get("launch_speed"), 0.0)
+        ) or 0.0
+        launch_omega = (
+            safe_float(sim.get("v4_launch_omega"), safe_float(r1.get("launch_omega"), 0.0))
+            if has_live_v4
+            else safe_float(r1.get("launch_omega"), 0.0)
+        ) or 0.0
 
         solo_sec = safe_float(sim.get("solo_lifespan_sec")) if sim else None
         solo_reason = sim.get("solo_end_reason") if sim else None
@@ -342,7 +454,6 @@ def main() -> None:
         elif leg and "FLY_AWAY" in (leg.get("legacy_label") or "") and bug_status == "NORMAL":
             bug_status = "FLY_AWAY"
 
-        inertia_ratio = safe_float(r1.get("inertia_ratio"), 1.0) or 1.0
         if bug_status == "NORMAL":
             bug_severity = 0.0
         elif bug_status == "NO_ROTATION":
@@ -352,7 +463,11 @@ def main() -> None:
         else:
             bug_severity = round(math.log10(max(inertia_ratio, 10.0)), 3)
 
-        theory_sec = safe_float(r1.get("solo_lifespan_theory_sec"), 0.0) or 0.0
+        theory_sec = (
+            compute_solo_theory(axial_inertia, launch_omega)
+            if has_live_v4
+            else (safe_float(r1.get("solo_lifespan_theory_sec"), 0.0) or 0.0)
+        )
         lifespan_eff = solo_sec if solo_sec is not None else theory_sec
 
         geom_ccw = safe_float(r1.get("geom_absorb_strength_ccw"), 0.0) or 0.0
@@ -395,10 +510,10 @@ def main() -> None:
             "mass": safe_float(sim.get("v4_mass")) if (sim and sim.get("v4_mass") is not None) else (safe_float(r1.get("mass"), 0.0) or 0.0),
             "area": safe_float(r1.get("area"), 0.0) or 0.0,
             "radius": safe_float(r1.get("radius"), 0.0) or 0.0,
-            "axial_inertia": safe_float(sim.get("v4_axial_inertia")) if (sim and sim.get("v4_axial_inertia") is not None) else (safe_float(r1.get("axial_inertia"), 0.0) or 0.0),
+            "axial_inertia": axial_inertia if axial_inertia is not None else 0.0,
             "inertia_ratio": inertia_ratio,
-            "launch_speed": safe_float(r1.get("launch_speed"), 0.0) or 0.0,
-            "launch_omega": safe_float(r1.get("launch_omega"), 0.0) or 0.0,
+            "launch_speed": launch_speed,
+            "launch_omega": launch_omega,
             "stat_speed": safe_float(r1.get("stat_speed"), 0.0) or 0.0,
             "stat_power": safe_float(r1.get("stat_power"), 0.0) or 0.0,
             "stat_balance": safe_float(r1.get("stat_balance"), 0.0) or 0.0,
@@ -452,23 +567,22 @@ def main() -> None:
         geom_by_font[r1["font"]][r1["char"]] = sectors36
 
         if sim is not None:
-            sim_details[key] = {
-                "solo_lifespan_sec": solo_sec,
-                "solo_end_reason": solo_reason,
-                "solo_max_y": solo_max_y,
-                "solo_max_vy": solo_max_vy,
-                "solo_max_tilt_deg": solo_max_tilt,
-                "total_exchanges": sim.get("total_exchanges", 0),
-                "crit_rate_measured": crit_meas,
-                "crit_rate_same": crit_same,
-                "crit_rate_rev": crit_rev,
-                "absorb_best_mean_delta": absorb_best_meas,
-                "absorb_min_opp_power_any": absorb_min_pow,
-                "dummy_nocrit": sim.get("dummy_nocrit", "◯|pop"),
-                "dummy_crit": sim.get("dummy_crit", "文|gothic"),
-                "matrix": mx,
-                "sectors_12": sim.get("sectors_12", []),
-                "sectors_36": sectors36,
+            sim_count += 1
+            sim_matrices[key] = mx
+            bucket = ord(r1["char"][0]) % SIM_BUCKETS
+            sim_shards[r1["font"]][bucket][r1["char"]] = {
+                "s": [
+                    solo_sec,
+                    solo_reason,
+                    solo_max_y,
+                    solo_max_vy,
+                    solo_max_tilt,
+                    sim.get("total_exchanges", 0),
+                ],
+                "c": [crit_meas, crit_same, crit_rev],
+                "a": [absorb_best_meas, absorb_min_pow],
+                "m": [compact_cond(mx.get(ck, {})) for ck in cond_keys],
+                "e": sim.get("sectors_12", []),
             }
 
     # 1. Write master CSV (UTF-8 BOM)
@@ -491,20 +605,20 @@ def main() -> None:
         for rec in master_records:
             w.writerow([rec.get(c, "") for c in master_cols] + [" | ".join(rec["tags"])])
 
-    # 2. Write detailed Phase-2 CSV
+    # 2. Write compressed detailed Phase-2 CSV
     detail_cols = [
         "char", "font", "unicode", "category", "bug_status", "mass",
         "solo_lifespan_sec", "solo_lifespan_theory_sec", "solo_end_reason",
         "crit_rate_measured", "crit_rate_same", "crit_rate_rev", "crit_tip_count",
         "absorb_best_mean_delta", "absorb_min_opp_power",
     ]
-    cond_keys = ["same_nocrit", "same_crit", "rev_nocrit", "rev_crit"]
     cond_sub = [
         "mean_delta_spin", "max_delta_spin", "absorb_prob", "peak_spin_ratio",
         "min_opp_power_to_absorb", "mean_delta_on_crit_taken", "absorb_prob_on_crit_taken",
         "crit_taken_count", "tier_mean_delta", "tier_absorb_prob",
     ]
-    with (data_dir / "moji_blade_sim_detailed.csv").open("w", encoding="utf-8-sig", newline="") as f:
+    sim_csv_gz = data_dir / "moji_blade_sim_detailed.csv.gz"
+    with gzip.open(sim_csv_gz, "wt", encoding="utf-8-sig", newline="") as f:
         w = csv.writer(f)
         hdr = list(detail_cols)
         for ck in cond_keys:
@@ -515,7 +629,6 @@ def main() -> None:
         for rec in master_records:
             if not rec["simulated"]:
                 continue
-            sd = sim_details[rec["key"]]
             row = [
                 rec["char"], rec["font"], rec["unicode"], rec["category"],
                 rec["bug_status"], rec["mass"], rec["solo_lifespan_sec"],
@@ -523,7 +636,7 @@ def main() -> None:
                 rec["crit_rate_measured"], rec["crit_rate_same"], rec["crit_rate_rev"],
                 rec["crit_tip_count"], rec["absorb_best_measured"], rec["absorb_min_opp_power"],
             ]
-            mx = sd["matrix"]
+            mx = sim_matrices[rec["key"]]
             for ck in cond_keys:
                 cobj = mx.get(ck, {})
                 for cs in cond_sub:
@@ -554,11 +667,16 @@ def main() -> None:
         encoding="utf-8",
     )
 
-    # 4. Write docs/data/sim_details.json
-    (docs_data_dir / "sim_details.json").write_text(
-        json.dumps(sim_details, ensure_ascii=False, separators=(",", ":")),
-        encoding="utf-8",
-    )
+    # 4. Write sharded compact docs/data/sim_details/{font}_{0..7}.json
+    shard_total_bytes = 0
+    for font_id, buckets in sim_shards.items():
+        for b_idx, b_map in enumerate(buckets):
+            shard_path = sim_shards_dir / f"{font_id}_{b_idx}.json"
+            shard_path.write_text(
+                json.dumps(b_map, ensure_ascii=False, separators=(",", ":")),
+                encoding="utf-8",
+            )
+            shard_total_bytes += shard_path.stat().st_size
 
     # 5. Write per-font lazy 36-sector geometric maps
     for font_id, gmap in geom_by_font.items():
@@ -572,7 +690,9 @@ def main() -> None:
         "generated_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "game_version": "v4.0.0",
         "total_glyphs": len(master_records),
-        "simulated_glyphs": len(sim_details),
+        "simulated_glyphs": sim_count,
+        "sim_details_sharded": True,
+        "sim_details_buckets": SIM_BUCKETS,
         "fonts": FONT_LABELS,
         "categories": CAT_LABELS,
         "opponents": {
@@ -593,12 +713,12 @@ def main() -> None:
     print("Build complete:")
     for p in [
         data_dir / "moji_blade_master_all.csv",
-        data_dir / "moji_blade_sim_detailed.csv",
+        sim_csv_gz,
         docs_data_dir / "meta.json",
         docs_data_dir / "all_glyphs.json",
-        docs_data_dir / "sim_details.json",
     ]:
         print(f"  {p.relative_to(base)}: {p.stat().st_size:,} B")
+    print(f"  docs/data/sim_details/* (32 shards): {shard_total_bytes:,} B total")
 
 
 if __name__ == "__main__":

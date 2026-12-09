@@ -1,4 +1,6 @@
 data/phase1_all_glyphs.jsonl
+data/phase2_sim_results.jsonl
+data/moji_blade_sim_detailed.csv
 __pycache__/
 *.pyc
 .ipynb_checkpoints/

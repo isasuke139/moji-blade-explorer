@@ -1,0 +1,180 @@
+name: Full Phase 2 Rapier3D Simulation (All 37,966 Glyphs)
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Execution mode (full = all 37,966 glyphs, smoke = quick shard pipeline test)
+        required: true
+        default: full
+        type: choice
+        options:
+          - full
+          - smoke
+      publish:
+        description: Commit & push merged datasets and update GitHub Pages (applies to full mode)
+        required: true
+        default: true
+        type: boolean
+
+jobs:
+  prepare-engine:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            scripts
+            README.md
+          sparse-checkout-cone-mode: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Sync live Moji Blade v4.0.0 engine
+        run: python3 scripts/sync_engine.py --out /tmp/moji_blade_v4
+
+      - name: Calibrate Rapier3D engine and dummy glyphs
+        run: node scripts/phase2_sim_benchmark.mjs --engine /tmp/moji_blade_v4 --calibrate
+
+      - name: Upload engine artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: moji-blade-engine
+          path: /tmp/moji_blade_v4
+          retention-days: 1
+
+  simulate-shard:
+    needs: prepare-engine
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+    steps:
+      - name: Checkout Phase 1 index and scripts
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            scripts
+            data/phase1_all_glyphs.jsonl.gz
+          sparse-checkout-cone-mode: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Download engine artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: moji-blade-engine
+          path: /tmp/moji_blade_v4
+
+      - name: Run shard ${{ matrix.shard }} (4 parallel Rapier3D workers)
+        run: |
+          LIMIT_ARGS=""
+          if [ "${{ inputs.mode }}" = "smoke" ]; then
+            LIMIT_ARGS="--limit-per-worker 2"
+          fi
+          python3 scripts/run_phase2_shard.py \
+            --p1 data/phase1_all_glyphs.jsonl.gz \
+            --engine /tmp/moji_blade_v4 \
+            --shard "${{ matrix.shard }}" \
+            --num-shards 20 \
+            --workers 4 \
+            --out "/tmp/phase2_shard_${{ matrix.shard }}.jsonl.gz" \
+            $LIMIT_ARGS
+
+      - name: Upload shard result
+        uses: actions/upload-artifact@v4
+        with:
+          name: phase2-shard-${{ matrix.shard }}
+          path: /tmp/phase2_shard_${{ matrix.shard }}.jsonl.gz
+          retention-days: 3
+
+  merge-and-publish:
+    needs: simulate-shard
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: write
+      pages: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Download all Phase 2 shard artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: phase2-shard-*
+          path: /tmp/shards
+          merge-multiple: true
+
+      - name: Merge shards into phase2_sim_results.jsonl.gz
+        run: |
+          MIN_VALID=37900
+          if [ "${{ inputs.mode }}" = "smoke" ]; then
+            MIN_VALID=10
+          fi
+          python3 scripts/merge_phase2_shards.py \
+            --shards-dir /tmp/shards \
+            --out data/phase2_sim_results.jsonl.gz \
+            --min-valid "$MIN_VALID"
+
+      - name: Rebuild CSVs and sharded GitHub Pages JSON datasets
+        run: python3 scripts/build_dataset.py --base .
+
+      - name: Verify file size limits (<= 45 MB per file)
+        run: |
+          python3 -c '
+          import pathlib, sys
+          bad = []
+          for root in ("data", "docs"):
+              for p in pathlib.Path(root).rglob("*"):
+                  if p.is_file() and p.stat().st_size > 45 * 1024 * 1024:
+                      bad.append((str(p), p.stat().st_size))
+          if bad:
+              print("ERROR files > 45MB:", bad, file=sys.stderr)
+              sys.exit(1)
+          print("Size check OK: all files in data/ and docs/ are <= 45 MB")
+          '
+
+      - name: Commit, push, and trigger GitHub Pages build
+        if: ${{ inputs.mode == 'full' && inputs.publish }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A data/ docs/
+          if ! git diff --cached --quiet; then
+            git commit -m "Update full Phase 2 Rapier3D simulation datasets (37,966 glyphs)"
+            git pull --rebase origin main
+            git push origin main
+            gh api -X POST "repos/${GITHUB_REPOSITORY}/pages/builds" || true
+          else
+            echo "No changes to commit."
+          fi
